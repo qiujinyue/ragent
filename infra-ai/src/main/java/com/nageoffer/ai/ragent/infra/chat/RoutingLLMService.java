@@ -23,6 +23,8 @@ import com.nageoffer.ai.ragent.framework.errorcode.BaseErrorCode;
 import com.nageoffer.ai.ragent.framework.exception.RemoteException;
 import com.nageoffer.ai.ragent.framework.trace.RagTraceNode;
 import com.nageoffer.ai.ragent.infra.enums.ModelCapability;
+import com.nageoffer.ai.ragent.infra.http.ModelClientException;
+import com.nageoffer.ai.ragent.infra.enums.Tier;
 import com.nageoffer.ai.ragent.infra.model.ModelHealthStore;
 import com.nageoffer.ai.ragent.infra.model.ModelRoutingExecutor;
 import com.nageoffer.ai.ragent.infra.model.ModelSelector;
@@ -46,7 +48,6 @@ import java.util.stream.Collectors;
 @Primary
 public class RoutingLLMService implements LLMService {
 
-    private static final int FIRST_PACKET_TIMEOUT_SECONDS = 60;
     private static final String STREAM_INTERRUPTED_MESSAGE = "流式请求被中断";
     private static final String STREAM_NO_PROVIDER_MESSAGE = "无可用大模型提供者";
     private static final String STREAM_START_FAILED_MESSAGE = "流式请求启动失败";
@@ -86,13 +87,25 @@ public class RoutingLLMService implements LLMService {
     }
 
     @Override
-    public String chat(ChatRequest request, String modelId) {
-        if (!StringUtils.hasText(modelId)) {
-            return chat(request);
+    @RagTraceNode(name = "llm-chat-routing", type = "LLM_ROUTING")
+    public String chat(ChatRequest request, Tier tier) {
+        return executor.executeWithFallback(
+                ModelCapability.CHAT,
+                selector.selectChatCandidates(Boolean.TRUE.equals(request.getThinking()), tier),
+                target -> clientsByProvider.get(target.candidate().getProvider()),
+                (client, target) -> client.chat(request, target)
+        );
+    }
+
+    @Override
+    @RagTraceNode(name = "llm-chat-routing", type = "LLM_ROUTING")
+    public String chat(ChatRequest request, Tier tier, String preferredModelId) {
+        if (!StringUtils.hasText(preferredModelId)) {
+            return chat(request, tier);
         }
         return executor.executeWithFallback(
                 ModelCapability.CHAT,
-                List.of(resolveTarget(modelId, Boolean.TRUE.equals(request.getThinking()))),
+                selector.selectChatCandidates(Boolean.TRUE.equals(request.getThinking()), tier, preferredModelId),
                 target -> clientsByProvider.get(target.candidate().getProvider()),
                 (client, target) -> client.chat(request, target)
         );
@@ -114,7 +127,8 @@ public class RoutingLLMService implements LLMService {
             if (client == null) {
                 continue;
             }
-            if (!healthStore.allowCall(target.id())) {
+            ModelHealthStore.CallPermit permit = healthStore.allowCall(target.id());
+            if (permit == null) {
                 continue;
             }
 
@@ -138,15 +152,20 @@ public class RoutingLLMService implements LLMService {
                 continue;
             }
 
-            ProbeStreamBridge.ProbeResult result = awaitFirstPacket(bridge, handle, callback);
+            long firstPacketBudgetMs = target.timeoutMs();
+            ProbeStreamBridge.ProbeResult result = awaitFirstPacket(bridge, handle, callback, firstPacketBudgetMs, permit);
 
             if (result.isSuccess()) {
                 healthStore.markSuccess(target.id());
                 return handle;
             }
 
-            // 失败处理
-            healthStore.markFailure(target.id());
+            // 失败处理：审查拒收不计入熔断，口径同 ModelRoutingExecutor
+            if (ModelClientException.isContentRejected(result.getError())) {
+                healthStore.releaseHalfOpenPermit(permit);
+            } else {
+                healthStore.markFailure(target.id());
+            }
             handle.cancel();
 
             lastError = buildLastErrorAndLog(result, target, label);
@@ -167,12 +186,18 @@ public class RoutingLLMService implements LLMService {
 
     private ProbeStreamBridge.ProbeResult awaitFirstPacket(ProbeStreamBridge bridge,
                                                            StreamCancellationHandle handle,
-                                                           StreamCallback callback) {
+                                                           StreamCallback callback,
+                                                           long firstPacketBudgetMs,
+                                                           ModelHealthStore.CallPermit permit) {
         try {
-            return firstPacketProbe.awaitFirstPacket(bridge, FIRST_PACKET_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            return firstPacketProbe.awaitFirstPacket(bridge, firstPacketBudgetMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            handle.cancel();
+            try {
+                handle.cancel();
+            } finally {
+                healthStore.releaseHalfOpenPermit(permit);
+            }
             RemoteException interruptedException = new RemoteException(STREAM_INTERRUPTED_MESSAGE, e, BaseErrorCode.REMOTE_ERROR);
             callback.onError(interruptedException);
             throw interruptedException;
@@ -218,12 +243,5 @@ public class RoutingLLMService implements LLMService {
         );
         callback.onError(finalException);
         return finalException;
-    }
-
-    private ModelTarget resolveTarget(String modelId, boolean deepThinking) {
-        return selector.selectChatCandidates(deepThinking).stream()
-                .filter(target -> modelId.equals(target.id()))
-                .findFirst()
-                .orElseThrow(() -> new RemoteException("Chat 模型不可用: " + modelId));
     }
 }

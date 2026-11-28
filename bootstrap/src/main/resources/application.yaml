@@ -6,8 +6,6 @@ server:
 spring:
   application:
     name: ragent${unique-name:}-service
-  config:
-    import: optional:classpath:.env[.properties]
 
   servlet:
     multipart:
@@ -34,29 +32,76 @@ spring:
       port: 6379
       password: wyang0538
 
-rocketmq:
-  name-server: 192.168.200.131:9876
-  producer:
-    group: ragent-producer${unique-name:}_pg
-    send-message-timeout: 2000
+ragent:
+  engine:
+    type: agent  # 执行架构档位，可选 workflow（v1 编排管线）/ agent（v2 ReAct 架构，RAG 管线降级为主 Agent 的一个 Tool）
+  demo-mode: false
+  eval:
+    enabled: true
+  input-guard:
+    type: llm  # 用户输入审核：llm（百炼 fast 档）/ aliyun（AI 安全护栏，控制台只开内容合规与提示词攻击）/ jev（ZenMux Jev，模型取 ai.jev）/ none（不审）
+    aliyun:
+      endpoint: green-cip.cn-shanghai.aliyuncs.com
+      region-id: cn-shanghai
+      access-key-id: ${ALIBABA_CLOUD_ACCESS_KEY_ID:}
+      access-key-secret: ${ALIBABA_CLOUD_ACCESS_KEY_SECRET:}
 
-milvus:
-  uri: http://localhost:19530
 
 rag:
+  storage:
+    type: s3
+    kb-bucket: ragent-sources
+    asset-bucket: ragent-assets
+    s3:
+      endpoint: http://localhost:9000
+      access-key: rustfsadmin
+      secret-key: rustfsadmin
+      region: us-east-1
+      path-style: true
+      public-url:
+    oss:
+      endpoint: https://oss-cn-hangzhou.aliyuncs.com
+      access-key: ${OSS_ACCESS_KEY:}
+      secret-key: ${OSS_SECRET_KEY:}
+      region: cn-hangzhou
+      public-url:
+
   vector:
-    type: pg  # 可选 milvus / pg
+    type: pg
+
+  intent:
+    type: llm
+    jev:
+      min-noul: 0.4
+
+  keyword:
+    type: none
+    es:
+      uris: http://127.0.0.1:9200
+      index: rag_keyword_store
+      analyzer: ik_max_word
+      search-analyzer: ik_smart
+
+  graph:
+    type: none
+    lightrag:
+      base-url: http://127.0.0.1:9621
+      query-mode: hybrid
+    embedding-model: qwen-emb-8b  # 与 LightRAG Compose 的百炼 text-embedding-v4 配置一致
 
   default:
     collection-name: rag_default_store
     dimension: 1536
     metric-type: COSINE
-    sse-timeout-ms: 300000  # SSE 全局超时（毫秒），默认 5 分钟
+    sse-timeout-ms: 300000
 
   query-rewrite:
     enabled: true
 
   rerank:
+    enabled: true
+
+  citation:
     enabled: true
 
   rate-limit:
@@ -68,10 +113,10 @@ rag:
       poll-interval-ms: 200
 
   memory:
-    history-keep-turns: 4
-    summary-start-turns: 5
+    history-keep-turns: 8
     summary-enabled: true
-    summary-max-chars: 200
+    summary-start-turns: 9
+    summary-max-chars: 400
     title-max-length: 30
 
   semaphore:
@@ -88,24 +133,55 @@ rag:
       batch-size: 20
       min-interval-seconds: 60
 
-  mcp:
-    servers:
-      - name: default
-        url: http://localhost:9099
-
   search:
+    default-top-k: 10
+    recall-budget: 20
+    scope:
+      min-intent-score: 0.4
+      confidence-threshold: 0.6
+      supplement-ratio: 0.25
     channels:
-      vector-global:
-        confidence-threshold: 0.6
-        top-k-multiplier: 3
-      intent-directed:
+      timeout-ms: 15000
+      vector:
         enabled: true
-        min-intent-score: 0.4
-        top-k-multiplier: 2
+      keyword:
+        enabled: false
+      graph:
+        enabled: false
+      web-search:
+        enabled: false
+        count: 5
+        timeout-seconds: 10
+        api-key: ${YDC_API_KEY:}
+    fusion:
+      strategy: rrf
+      rrf-k: 20                   # 候选池通常仅 20~40 条，k=60 会过度平滑名次；调低至 20 让头部更有区分度（配合「检索归因」日志校准）
+      rerank-candidate-limit: 40  # ② RRF 融合后送入 Rerank 的候选池上限，<=0 不截断（经验值 40~100）
+      channel-weights:
+        vector: 1.0
+        keyword: 1.0
+        graph: 0.8
+        web-search: 0.5
+    # 证据相关性闸门：检索只保证返回最像的 N 条，库里没答案时照样满额返回，这里补一道相关度下限
+    evidence:
+      min-rerank-score: 0.2   # 整批最高精排分低于此值则整批丢弃，0=关闭；随 reranker 而变，换模型看「检索归因 - 精排分布」重测
+    # 精排与回答上下文带文档名（原样取 doc_name）：同模板文档的续块正文没有产品名，靠它分辨片段属于哪篇；来源摘录与测评 contexts 保留原文，但进上下文的片段和排名会变，测评分数随之变化
+    include-doc-name: true
 
   trace:
     enabled: true
     max-error-length: 1000
+
+  # 图片解析（图生文）配置
+  image-parse:
+    description-prompt: |-
+      请把这张图片的内容转写成一段自包含的知识文本，用于知识库检索与问答，不要描述颜色、布局、字体等视觉样式。要求：
+      1. 开头用一两句话说明这张图是什么（主题、类型、用途），让人不看图也能明白讲的是什么。
+      2. 随后按图中的分组、层级、流程关系，完整转写所有文字内容（OCR），保留每个分组标题与其下属条目的归属关系，不要遗漏任何文字。
+      3. 若是图表、架构图或流程图，请补充说明各部分之间的关系（如包含、调用、先后顺序），而不只是罗列文字。
+      4. 保持术语准确完整，表述贴近用户可能的提问方式。
+      5. 最后另起一行，用一句话自然引出图片（例如"下方为该内容对应的原始图片："），以便在这段文字后紧接着展示图片。
+    max-output-tokens: 4096
 
 ai:
   providers:
@@ -120,18 +196,47 @@ ai:
       endpoints:
         chat: /compatible-mode/v1/chat/completions
         rerank: /api/v1/services/rerank/text-rerank/text-rerank
+        embedding: /compatible-mode/v1/embeddings
     aihubmix:
       url: https://aihubmix.com
       api-key: ${AIHUBMIX_API_KEY:}
       endpoints:
         chat: /v1/chat/completions
         embedding: /v1/embeddings
-    siliconflow:
-      url: https://api.siliconflow.cn
-      api-key: ${SILICONFLOW_API_KEY:}
+    deepseek:
+      url: https://api.deepseek.com
+      api-key: ${DEEPSEEK_API_KEY:}
       endpoints:
         chat: /v1/chat/completions
-        embedding: /v1/embeddings
+    hunyuan:
+      url: https://tokenhub.tencentmaas.com
+      api-key: ${HUNYUAN_API_KEY:}
+      endpoints:
+        chat: /v1/chat/completions
+    kimi:
+      url: https://api.moonshot.cn
+      api-key: ${MOONSHOT_API_KEY:}
+      endpoints:
+        chat: /v1/chat/completions
+    zenmux:
+      url: https://zenmux.ai
+      api-key: ${ZENMUX_API_KEY:}
+      endpoints:
+        chat: /api/v1/chat/completions
+        jev: /api/v1/systemone
+    zenmux-anthropic:
+      url: https://zenmux.ai
+      api-key: ${ZENMUX_API_KEY:}
+      endpoints:
+        chat: /api/anthropic/v1/messages
+
+  jev:
+    default-model: jev-stable
+    candidates:
+      - id: jev-stable
+        provider: zenmux
+        model: typesafe/jev-1.14
+        enabled: true
 
   selection:
     failure-threshold: 2
@@ -141,38 +246,55 @@ ai:
     message-chunk-size: 1
 
   chat:
-    default-model: qwen-plus
-    deep-thinking-model: qwen3-max
     candidates:
       - id: qwen-plus
         provider: bailian
         model: qwen-plus-latest
-        priority: 1
+      - id: qwen-flash
+        provider: bailian
+        model: qwen-flash
       - id: qwen3-local
         provider: ollama
         model: qwen3:8b-fp16
-        priority: 2
-      - id: qwen3-max
+      - id: qwen3.8
         provider: bailian
-        model: qwen3-max
-        supports-thinking: true
-        priority: 3
-      - id: glm-4.7
-        provider: siliconflow
-        model: Pro/zai-org/GLM-4.7
-        supports-thinking: true
-        priority: 4
-      - id: gpt-5.4
+        model: qwen3.8-27b
+      - id: gpt-6.1-sol
         provider: aihubmix
-        model: gpt-5.4
-        priority: 5
+        model: gpt-6.1-sol
+      - id: deepseek-flash
+        provider: deepseek
+        model: deepseek-flash
+        supports-thinking: true
+      - id: hy4
+        provider: hunyuan
+        model: hy4
+        supports-thinking: true
+      - id: kimi-k3.1-pro
+        provider: kimi
+        model: kimi-k3.1-pro
+        supports-thinking: true
+
+    default-tier: standard
+    deep-thinking-tier: deep
+
+    tiers:
+      fast:
+        candidates: [ qwen-flash, qwen-plus, qwen3-local ]
+        timeout-ms: 5000
+      standard:
+        candidates: [ qwen3.8, qwen-plus, deepseek-flash, qwen3-local ]
+        timeout-ms: 120000
+      deep:
+        candidates: [ deepseek-flash ]
+        timeout-ms: 180000
 
   embedding:
     default-model: qwen-emb-8b
     candidates:
       - id: qwen-emb-8b
-        provider: siliconflow
-        model: Qwen/Qwen3-Embedding-8B
+        provider: bailian
+        model: text-embedding-v4
         dimension: ${rag.default.dimension}
         priority: 1
       - id: qwen-emb-local
@@ -198,10 +320,26 @@ ai:
         model: noop
         priority: 100
 
-rustfs:
-  url: http://192.168.200.131:9000
-  access-key-id: rustfsadmin
-  secret-access-key: rustfsadmin
+  vlm:
+    default-model: qwen-vl-max
+    candidates:
+      - id: qwen-vl-max
+        provider: bailian
+        model: qwen-vl-max
+
+mineru:
+  api-url: https://mineru.net/api/v4
+  api-key: ${MINERU_API_KEY:}
+  poll-interval-seconds: 5
+  timeout-seconds: 300
+  enable-table: true
+  enable-formula: true
+  ocr: false
+  language: ch
+  concurrency-limit: 5
+  semaphore-name: rag:mineru:parse
+  max-wait-seconds: 30
+  lease-seconds: 900
 
 sa-token:
   token-name: Authorization
@@ -212,7 +350,11 @@ sa-token:
   is-log: false
   is-print: false
 
-app:
-  demo-mode: false
-  eval:
-    enabled: true
+rocketmq:
+  name-server: 192.168.200.131:9876
+  producer:
+    group: ragent-producer${unique-name:}_pg
+    send-message-timeout: 2000
+
+milvus:
+  uri: http://localhost:19530

@@ -1,18 +1,74 @@
 import { api } from "@/services/api";
 
 export interface SystemSettings {
-  upload: {
-    maxFileSize: number;
-    maxRequestSize: number;
+  engine: {
+    type: string;
+  };
+  agent: AgentSettings | null;
+  backends: {
+    storage: {
+      type: string;
+      kbBucket: string;
+      assetBucket: string;
+      endpoint?: string | null;
+      publicUrl?: string | null;
+      region?: string | null;
+    };
+    vector: {
+      type: string;
+    };
+    keyword: {
+      type: string;
+      uris?: string | null;
+      index?: string | null;
+      analyzer?: string | null;
+      searchAnalyzer?: string | null;
+    };
+    graph: {
+      type: string;
+      baseUrl?: string | null;
+      queryMode?: string | null;
+      embeddingModel?: string | null;
+    };
   };
   rag: {
     default: {
       collectionName: string;
       dimension: number;
       metricType: string;
+      sseTimeoutMs: number;
     };
-    queryRewrite: {
-      enabled: boolean;
+    features: {
+      queryRewrite: boolean;
+      rerank: boolean;
+      citation: boolean;
+      contextEnrich: boolean;
+      trace: boolean;
+    };
+    search: {
+      defaultTopK: number;
+      recallBudget: number;
+      scope: {
+        minIntentScore: number;
+        confidenceThreshold: number;
+        supplementRatio: number;
+      };
+      channels: {
+        timeoutMs: number;
+        vector: RetrievalChannel;
+        keyword: RetrievalChannel;
+        graph: RetrievalChannel;
+        webSearch: RetrievalChannel & {
+          count: number;
+          timeoutSeconds: number;
+          apiKeyConfigured: boolean;
+        };
+      };
+      fusion: {
+        strategy: string;
+        rrfK: number;
+        rerankCandidateLimit: number;
+      };
     };
     rateLimit: {
       global: {
@@ -50,13 +106,50 @@ export interface SystemSettings {
     chat: ModelGroup;
     embedding: ModelGroup;
     rerank: ModelGroup;
+    vlm?: ModelGroup | null;
   };
+  upload: {
+    maxFileSize: number;
+    maxRequestSize: number;
+  };
+}
+
+export interface AgentSettings {
+  chat: { provider: string; model: string };
+  maxIters: number;
+  maxRetries: number;
+  sseTimeoutMs: number;
+  maxConcurrentRunsPerUser: number;
+  memory: {
+    contextWindowChars: number;
+    summaryEnabled: boolean;
+    longTermEnabled: boolean;
+    evictableTools: string[];
+    trimTriggerChars: number;
+    compactTriggerChars: number;
+    keepRecentChars: number;
+    summaryTargetChars: number;
+  };
+  traceEnabled: boolean;
+}
+
+export interface RetrievalChannel {
+  enabled: boolean;
+  weight: number;
 }
 
 export interface ModelGroup {
   defaultModel?: string | null;
-  deepThinkingModel?: string | null;
   candidates: ModelCandidate[];
+  // chat 组档位机制字段，embedding/rerank/vlm 为空
+  defaultTier?: string | null;
+  deepThinkingTier?: string | null;
+  tiers?: Record<string, TierConfig> | null;
+}
+
+export interface TierConfig {
+  candidates: string[];
+  timeoutMs?: number | null;
 }
 
 export interface ModelCandidate {
@@ -71,5 +164,5 @@ export interface ModelCandidate {
 }
 
 export async function getSystemSettings(): Promise<SystemSettings> {
-  return api.get<SystemSettings, SystemSettings>("/rag/settings");
+  return api.get<SystemSettings, SystemSettings>("/system/settings");
 }
